@@ -57,7 +57,30 @@ from urllib.parse import urlparse
 from network_model import VirtualNetwork
 from logger import SimulatorLogger
 from attack_engine import AttackEngine
-from config import GUI_HOST, GUI_PORT
+from config import GUI_HOST, GUI_PORT, DOS_DEFAULT_DURATION, DOS_DEFAULT_PPS
+
+# ── Request limits / allow-lists ─────────────────────────────────────
+ATTACK_TYPES     = frozenset({"scan", "brute", "dos", "recon", "mitm", "sqli", "lateral"})
+MAX_BODY_BYTES   = 10_000
+MAX_DOS_DURATION = 30          # seconds
+MAX_DOS_PPS      = 100_000
+# Host headers we answer to. Anything else (e.g. a DNS-rebinding domain) gets 403.
+ALLOWED_HOSTS    = frozenset({f"{GUI_HOST}:{GUI_PORT}", f"127.0.0.1:{GUI_PORT}", f"localhost:{GUI_PORT}"})
+
+# The dashboard is served from the same origin as the API, so no CORS headers are
+# sent. 'unsafe-inline' is required because the SPA's JS/CSS are embedded inline.
+_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src https://fonts.gstatic.com; connect-src 'self'; img-src 'self' data:; "
+        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+
+
+class RequestError(ValueError):
+    """Raised for an invalid API request; the message is safe to return to the client."""
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
 
 # ── Module-level shared state (set by launch_gui) ────────────────────
 _network: VirtualNetwork  = None   # type: ignore[assignment]
@@ -90,6 +113,72 @@ class _ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
 def _result_to_dict(attack_type: str, result) -> dict:
     """Convert any result dataclass to a JSON-safe dict."""
     return {"type": attack_type, "data": dataclasses.asdict(result)}
+
+
+def _int_in_range(value, lo: int, hi: int, field: str) -> int:
+    # bool is a subclass of int in Python; reject it explicitly.
+    if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+        raise RequestError(f"'{field}' must be an integer between {lo} and {hi}")
+    return value
+
+
+def validate_attack_request(body, network: VirtualNetwork) -> dict:
+    """
+    Turn an untrusted JSON body into a clean request containing only allow-listed
+    values: known attack types, IPs of nodes in the virtual network, service names
+    that exist in the network, and bounded integers. Nothing user-controlled reaches
+    the logger, the results panel or the engine unless it passed these checks.
+    """
+    if not isinstance(body, dict):
+        raise RequestError("Request body must be a JSON object")
+
+    attack = body.get("attack")
+    if attack not in ATTACK_TYPES:
+        raise RequestError("Unknown attack type")
+
+    opts = body.get("options") or {}
+    if not isinstance(opts, dict):
+        raise RequestError("'options' must be a JSON object")
+
+    clean = {"attack": attack, "target": "", "options": {}}
+    if attack == "recon":
+        return clean  # reconnaissance sweeps the whole network; no target needed
+
+    target = body.get("target")
+    if not isinstance(target, str) or network.get_node(target) is None:
+        raise RequestError("Target must be the IP of a node in the virtual network")
+    clean["target"] = target
+
+    if attack == "scan":
+        rng = opts.get("range", [1, 1024])
+        if not isinstance(rng, (list, tuple)) or len(rng) != 2:
+            raise RequestError("'range' must be [first_port, last_port]")
+        lo = _int_in_range(rng[0], 1, 65535, "range[0]")
+        hi = _int_in_range(rng[1], lo, 65535, "range[1]")
+        clean["options"]["range"] = [lo, hi]
+
+    elif attack in ("brute", "sqli"):
+        service = opts.get("service", "SSH" if attack == "brute" else "HTTP")
+        known = {s.name for node in network.nodes.values() for s in node.services}
+        if service not in known:
+            raise RequestError("Unknown service")
+        clean["options"]["service"] = service
+
+    elif attack == "dos":
+        clean["options"]["duration"] = _int_in_range(
+            opts.get("duration", DOS_DEFAULT_DURATION), 1, MAX_DOS_DURATION, "duration")
+        clean["options"]["pps"] = _int_in_range(
+            opts.get("pps", DOS_DEFAULT_PPS), 1, MAX_DOS_PPS, "pps")
+
+    elif attack == "mitm":
+        gateway = opts.get("gateway")
+        if not isinstance(gateway, str) or network.get_node(gateway) is None:
+            raise RequestError("Gateway must be the IP of a node in the virtual network")
+        if gateway == target:
+            raise RequestError("Gateway and target must be different nodes")
+        clean["options"]["gateway"] = gateway
+
+    return clean
 
 
 def _run_attack(body: dict) -> None:
@@ -351,8 +440,13 @@ function updateStats(){
 }
 
 // ── Terminal ───────────────────────────────────────────────────────
+// Escape before inserting any server-provided text into innerHTML.
+function esc(v){
+  return String(v).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+// Highlights keywords in an already-escaped string (the keywords contain no special characters).
 function hi(msg){
-  return msg
+  return esc(msg)
     .replace(/(OPEN|ALIVE|SUCCESS|gained)/g,'<span class="hg">$1</span>')
     .replace(/(FAILED|LOCKED|DOWN|COMPROMISED|CRACKED|vulnerable)/gi,'<span class="hd">$1</span>');
 }
@@ -361,15 +455,15 @@ function appendEntry(entry){
   const empty = term.querySelector(".empty-term");
   if(empty) empty.remove();
   const LVL = {INFO:"INFO",WARNING:"WARN",ALERT:"ALERT",CRITICAL:"CRIT"};
-  const lvl = LVL[entry.level] || entry.level;
+  const lvl = LVL[entry.level] || "INFO";
   const div = document.createElement("div");
   div.className = "ll";
   div.innerHTML =
-    `<span class="lts">${entry.timestamp.slice(11,23)}</span>` +
+    `<span class="lts">${esc(String(entry.timestamp).slice(11,23))}</span>` +
     `<span class="llv ${lvl}">[${lvl}]</span>` +
-    `<span class="lm"><span class="hi">${entry.source_ip}</span> ` +
+    `<span class="lm"><span class="hi">${esc(entry.source_ip)}</span> ` +
     `<span style="color:var(--dim)">\u2192</span> ` +
-    `<span class="hi">${entry.target_ip}</span>&nbsp;&nbsp;${hi(entry.message)}</span>`;
+    `<span class="hi">${esc(entry.target_ip)}</span>&nbsp;&nbsp;${hi(entry.message)}</span>`;
   term.appendChild(div);
   term.scrollTop = term.scrollHeight;
   logs++;
@@ -663,7 +757,7 @@ async function runSim(){
 }
 async function resetNetwork(){
   if(running) return;
-  await fetch("/api/reset",{method:"POST"});
+  await fetch("/api/reset",{method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"});
   clearTerm();
 }
 
@@ -801,28 +895,58 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass  # silence default access log
 
+    def _security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", _CSP)
+
     def _send(self, code: int, ctype: str, body):
         data = body.encode() if isinstance(body, str) else body
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self._security_headers()
         self.end_headers()
         self.wfile.write(data)
 
     def _json(self, code: int, payload: dict):
         self._send(code, "application/json", json.dumps(payload))
 
-    def do_OPTIONS(self):
-        self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
+    def _host_allowed(self) -> bool:
+        """Blocks DNS-rebinding: a malicious domain resolving to 127.0.0.1 sends its own Host."""
+        if self.headers.get("Host", "") in ALLOWED_HOSTS:
+            return True
+        self._json(403, {"error": "Forbidden host"})
+        return False
+
+    def _read_json_body(self):
+        """
+        Only accept application/json. Browsers cannot send that content type
+        cross-origin without a CORS preflight, which this server never approves,
+        so other websites cannot drive the simulator from the user's browser.
+        """
+        ctype = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            raise RequestError("Content-Type must be application/json", 415)
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            raise RequestError("Invalid Content-Length") from None
+        if length < 0 or length > MAX_BODY_BYTES:
+            raise RequestError("Request body too large", 413)
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            return json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise RequestError("Request body must be valid JSON") from None
 
     # ── GET ─────────────────────────────────────────────────────────
 
     def do_GET(self):
+        if not self._host_allowed():
+            return
         path = urlparse(self.path).path
         if path in ("/", "/index.html"):
             self._send(200, "text/html; charset=utf-8", _HTML)
@@ -853,7 +977,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type",  "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
 
         try:
@@ -872,9 +996,20 @@ class _Handler(BaseHTTPRequestHandler):
     # ── POST ────────────────────────────────────────────────────────
 
     def do_POST(self):
-        path   = urlparse(self.path).path
-        length = int(self.headers.get("Content-Length", 0))
-        body   = json.loads(self.rfile.read(length)) if length else {}
+        if not self._host_allowed():
+            return
+        path = urlparse(self.path).path
+        if path not in ("/api/attack", "/api/reset"):
+            self._send(404, "text/plain", "Not found")
+            return
+
+        try:
+            body = self._read_json_body()
+            if path == "/api/attack":
+                body = validate_attack_request(body, _network)
+        except RequestError as exc:
+            self._json(exc.status, {"error": str(exc)})
+            return
 
         if path == "/api/attack":
             with _state_lock:
@@ -900,9 +1035,6 @@ class _Handler(BaseHTTPRequestHandler):
                          "Network state reset — all nodes restored to initial state.",
                          "reset")
             self._json(200, {"status": "ok"})
-
-        else:
-            self._send(404, "text/plain", "Not found")
 
 
 # ── Public launcher ──────────────────────────────────────────────────
