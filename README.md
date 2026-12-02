@@ -54,3 +54,7 @@ For education only. The simulator models attacker behaviour to teach detection a
 ## Author
 
 Apurvaansh Sharma
+
+## License
+
+MIT — see [LICENSE](LICENSE).
